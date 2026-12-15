@@ -1,14 +1,24 @@
 import os
+import time
 from datetime import datetime, timedelta
+
 import baostock as bs
 import pandas as pd
 
-# 从 Variable 读取自选股，例如 600519,300750,002594
+# ===== 可调参数（也可以在 Variables 里通过环境变量覆盖） =====
+POOL = (os.environ.get("POOL", "hs300").strip().lower() or "hs300")
+TOP_N = int(os.environ.get("TOP_N", "20") or 20)
+MAX_PE = float(os.environ.get("MAX_PE", "60"))
+MAX_PB = float(os.environ.get("MAX_PB", "10"))
+MIN_AVG_AMOUNT = float(os.environ.get("MIN_AVG_AMOUNT", "50000000"))
+MAX_VOL20 = float(os.environ.get("MAX_VOL20", "5.0"))
+
 STOCK_LIST = [s.strip() for s in os.environ.get("STOCK_LIST", "").split(",") if s.strip()]
+
+HISTORY_FIELDS = "date,code,close,volume,amount,turn,tradestatus,pctChg,peTTM,pbMRQ"
 
 
 def to_bs_code(code: str) -> str:
-    """把 6 位股票代码转成 baostock 格式：sh.600519 / sz.000001"""
     code = code.strip()
     if code.startswith(("sh.", "sz.", "bj.")):
         return code
@@ -17,129 +27,216 @@ def to_bs_code(code: str) -> str:
     return f"sz.{code}"
 
 
-def get_stock_name(bs_code: str) -> str:
-    """获取股票简称，失败时退回代码"""
-    try:
-        rs = bs.query_stock_basic(code=bs_code)
-        if rs.error_code == "0" and rs.next():
-            return rs.get_row_data()[1]
-    except Exception:
-        pass
-    return bs_code.split(".")[-1]
+def get_stock_pool() -> pd.DataFrame:
+    """返回 columns: bs_code, name"""
+    if POOL == "custom":
+        if not STOCK_LIST:
+            raise RuntimeError("POOL=custom 但 STOCK_LIST 为空")
+        rows = []
+        for raw in STOCK_LIST:
+            bs_code = to_bs_code(raw)
+            rs = bs.query_stock_basic(code=bs_code)
+            name = raw
+            status = "1"
+            if rs.error_code == "0":
+                while rs.next():
+                    d = dict(zip(rs.fields, rs.get_row_data()))
+                    name = d.get("code_name") or raw
+                    status = d.get("status") or "1"
+            if status == "1":
+                rows.append({"bs_code": bs_code, "name": name})
+        return pd.DataFrame(rows)
 
+    if POOL == "zz500":
+        rs = bs.query_zz500_stocks()
+    else:
+        rs = bs.query_hs300_stocks()
 
-def fetch_latest_data() -> pd.DataFrame:
-    """登录 baostock，逐个获取自选股最近交易日的数据"""
-    lg = bs.login()
-    if lg.error_code != "0":
-        raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
-
-    end_date = datetime.now().strftime("%Y-%m-%d")
-    start_date = (datetime.now() - timedelta(days=14)).strftime("%Y-%m-%d")
-    fields = "date,code,close,pctChg,peTTM,turn,tradestatus"
+    if rs.error_code != "0":
+        raise RuntimeError(f"获取股票池失败: {rs.error_msg}")
 
     rows = []
-    try:
-        for raw_code in STOCK_LIST:
-            bs_code = to_bs_code(raw_code)
-            rs = bs.query_history_k_data_plus(
-                bs_code,
-                fields,
-                start_date=start_date,
-                end_date=end_date,
-                frequency="d",
-                adjustflag="3"
-            )
+    while rs.next():
+        d = dict(zip(rs.fields, rs.get_row_data()))
+        rows.append({
+            "bs_code": d.get("code"),
+            "name": d.get("code_name", ""),
+        })
 
-            if rs.error_code != "0":
-                print(f"[警告] {bs_code} 查询失败: {rs.error_msg}")
-                continue
-
-            stock_rows = []
-            while rs.next():
-                stock_rows.append(rs.get_row_data())
-
-            if not stock_rows:
-                print(f"[警告] {bs_code} 近期无行情数据")
-                continue
-
-            # 取最近一个交易日的数据
-            latest = stock_rows[-1]
-            name = get_stock_name(bs_code)
-
-            rows.append({
-                "代码": raw_code,
-                "名称": name,
-                "日期": latest[0],
-                "最新价": latest[2],
-                "涨跌幅%": latest[3],
-                "市盈率TTM": latest[4],
-                "换手率%": latest[5],
-                "交易状态": latest[6],
-            })
-    finally:
-        bs.logout()
-
-    if not rows:
-        return pd.DataFrame()
-
-    df = pd.DataFrame(rows)
-    for col in ["最新价", "涨跌幅%", "市盈率TTM", "换手率%"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df["交易状态"] = pd.to_numeric(df["交易状态"], errors="coerce")
+    df = pd.DataFrame(rows).dropna(subset=["bs_code"])
+    df = df[~df["name"].str.contains("ST|退", case=False, na=False)]
     return df
 
 
-def screen(df: pd.DataFrame) -> pd.DataFrame:
-    """筛选逻辑：正常交易、0 < PE(TTM) < 50、当日上涨"""
+def fetch_history(bs_code: str, start_date: str, end_date: str):
+    fields = HISTORY_FIELDS
+    for attempt in range(2):
+        rs = bs.query_history_k_data_plus(
+            bs_code,
+            fields,
+            start_date=start_date,
+            end_date=end_date,
+            frequency="d",
+            adjustflag="2",  # 前复权，技术指标更连续
+        )
+        if rs.error_code == "0":
+            rows = []
+            while rs.next():
+                rows.append(rs.get_row_data())
+            return rows
+        time.sleep(1)
+    return []
+
+
+def calc_metrics(bs_code: str, name: str, rows) -> dict:
+    if not rows:
+        return {"ok": False, "reason": "无行情数据", "bs_code": bs_code, "name": name}
+
+    df = pd.DataFrame(rows, columns=HISTORY_FIELDS.split(","))
+    for col in ["close", "volume", "amount", "turn", "tradestatus", "pctChg", "peTTM", "pbMRQ"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["close"]).sort_values("date")
+
+    if len(df) < 60:
+        return {"ok": False, "reason": "交易日不足60天", "bs_code": bs_code, "name": name}
+
+    latest = df.iloc[-1]
+    if int(latest["tradestatus"]) != 1:
+        return {"ok": False, "reason": "停牌", "bs_code": bs_code, "name": name}
+
+    close = df["close"]
+    price = float(latest["close"])
+    ma5 = close.rolling(5).mean().iloc[-1]
+    ma10 = close.rolling(10).mean().iloc[-1]
+    ma20 = close.rolling(20).mean().iloc[-1]
+    ma60 = close.rolling(60).mean().iloc[-1]
+
+    ret20 = price / close.iloc[-21] - 1
+    ret60 = price / close.iloc[-61] - 1
+
+    pct = pd.to_numeric(df["pctChg"], errors="coerce")
+    vol20 = float(pct.iloc[-20:].std())  # 单位：%
+    avg_amount20 = float(df["amount"].iloc[-20:].mean())
+    turn20 = float(df["turn"].iloc[-20:].mean())
+    high60 = float(close.iloc[-60:].max())
+    drawdown60 = price / high60 - 1
+
+    pe = float(latest["peTTM"]) if pd.notna(latest["peTTM"]) else None
+    pb = float(latest["pbMRQ"]) if pd.notna(latest["pbMRQ"]) else None
+
+    # ===== 第一层：硬过滤 =====
+    reasons = []
+    if not pe or pe <= 0 or pe >= MAX_PE:
+        reasons.append(f"PE异常({pe})")
+    if not pb or pb <= 0 or pb >= MAX_PB:
+        reasons.append(f"PB异常({pb})")
+    if avg_amount20 < MIN_AVG_AMOUNT:
+        reasons.append("成交额不足")
+    if not (price > ma20 > ma60):
+        reasons.append("非多头趋势")
+    if not (0 < ret20 < 0.30):
+        reasons.append("20日动量不符")
+    if drawdown60 < -0.15:
+        reasons.append("距60日高点回撤过大")
+    if vol20 > MAX_VOL20:
+        reasons.append(f"波动率过高({vol20:.2f}%)")
+
+    if reasons:
+        return {
+            "ok": False,
+            "reason": ";".join(reasons),
+            "bs_code": bs_code,
+            "name": name,
+        }
+
+    return {
+        "ok": True,
+        "bs_code": bs_code,
+        "name": name,
+        "code": bs_code.split(".")[-1],
+        "date": latest["date"],
+        "price": price,
+        "pe": pe,
+        "pb": pb,
+        "ma20": float(ma20),
+        "ma60": float(ma60),
+        "ret20": ret20 * 100,
+        "ret60": ret60 * 100,
+        "vol20": vol20,
+        "avg_amount20": avg_amount20,
+        "turn20": turn20,
+        "drawdown60": drawdown60 * 100,
+        "trend_strength": (price / ma60 - 1) * 100,
+    }
+
+
+def score_and_rank(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
-    result = df[
-        (df["交易状态"] == 1) &
-        (df["最新价"] > 0) &
-        (df["市盈率TTM"] > 0) &
-        (df["市盈率TTM"] < 50) &
-        (df["涨跌幅%"] > 0)
-    ].copy()
-    return result
+
+    # 默认 rank(pct=True) 数值越大得分越高
+    # 对越小越好的因子用 ascending=False
+    df["score_trend"] = df["trend_strength"].rank(pct=True, ascending=True)
+    df["score_mom"] = df["ret20"].rank(pct=True, ascending=True)
+    df["score_pe"] = df["pe"].rank(pct=True, ascending=False)
+    df["score_pb"] = df["pb"].rank(pct=True, ascending=False)
+    df["score_value"] = 0.6 * df["score_pe"] + 0.4 * df["score_pb"]
+    df["score_liq"] = df["avg_amount20"].rank(pct=True, ascending=True)
+    df["score_lowvol"] = df["vol20"].rank(pct=True, ascending=False)
+
+    df["score"] = 100 * (
+        0.25 * df["score_trend"]
+        + 0.20 * df["score_mom"]
+        + 0.25 * df["score_value"]
+        + 0.15 * df["score_liq"]
+        + 0.15 * df["score_lowvol"]
+    )
+
+    df = df.sort_values(["score", "ret20"], ascending=[False, False]).reset_index(drop=True)
+    return df
 
 
-def format_result(all_df: pd.DataFrame, result_df: pd.DataFrame) -> str:
+def format_markdown(all_df: pd.DataFrame, passed_df: pd.DataFrame, fail_count: int, pool_size: int) -> str:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines = [
-        "# 选股结果",
+        "# 量化选股结果",
         "",
-        f"更新时间：{now}",
-        f"自选股总数：{len(STOCK_LIST)}，成功获取行情：{len(all_df)}，满足条件：{len(result_df)}",
-        ""
+        f"- 更新时间：{now}",
+        f"- 股票池：{POOL}（{pool_size} 只）",
+        f"- 通过硬过滤：{len(passed_df)} 只，淘汰：{fail_count} 只",
+        f"- 输出 Top：{min(TOP_N, len(passed_df))} 只",
+        "",
+        "## 策略规则",
+        f"- PE(TTM) ∈ (0, {MAX_PE:g})，PB ∈ (0, {MAX_PB:g})",
+        f"- 20日日均成交额 ≥ {MIN_AVG_AMOUNT/1e8:.2f} 亿元",
+        "- 多头趋势：收盘价 > MA20 > MA60",
+        "- 20日涨幅 ∈ (0%, 30%)，距60日高点回撤 ≤ 15%",
+        f"- 20日波动率 ≤ {MAX_VOL20:g}%",
+        "- 打分：趋势25% + 动量20% + 估值25% + 流动性15% + 低波动15%",
+        "",
     ]
 
-    if result_df.empty:
-        lines.append("今日无股票满足筛选条件。")
+    if passed_df.empty:
+        lines.append("## 结果")
         lines.append("")
-        lines.append("## 自选股行情明细")
+        lines.append("今日没有股票通过全部过滤条件。")
         lines.append("")
-        lines.append("| 代码 | 名称 | 日期 | 最新价 | 涨跌幅% | 市盈率TTM | 换手率% |")
-        lines.append("|---|---|---|---|---|---|---|")
-        for _, r in all_df.iterrows():
-            pe = r["市盈率TTM"]
-            pe_str = "-" if pd.isna(pe) else f"{pe:.2f}"
-            lines.append(
-                f"| {r['代码']} | {r['名称']} | {r['日期']} | {r['最新价']:.2f} | "
-                f"{r['涨跌幅%']:.2f} | {pe_str} | {r['换手率%']:.2f} |"
-            )
-        return "\n".join(lines) + "\n"
+        return "\n".join(lines)
 
-    lines.append("## 满足条件股票")
+    top = passed_df.head(TOP_N)
+    lines.append("## Top 选股")
     lines.append("")
-    lines.append("| 代码 | 名称 | 日期 | 最新价 | 涨跌幅% | 市盈率TTM | 换手率% |")
-    lines.append("|---|---|---|---|---|---|---|")
-    for _, r in result_df.iterrows():
+    lines.append("| 排名 | 代码 | 名称 | 现价 | PE | PB | 20日涨幅% | 20日均额(亿) | 波动率% | 得分 |")
+    lines.append("|---:|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    for i, r in top.iterrows():
         lines.append(
-            f"| {r['代码']} | {r['名称']} | {r['日期']} | {r['最新价']:.2f} | "
-            f"{r['涨跌幅%']:.2f} | {r['市盈率TTM']:.2f} | {r['换手率%']:.2f} |"
+            f"| {i+1} | {r['code']} | {r['name']} | {r['price']:.2f} | "
+            f"{r['pe']:.1f} | {r['pb']:.2f} | {r['ret20']:.2f} | "
+            f"{r['avg_amount20']/1e8:.2f} | {r['vol20']:.2f} | {r['score']:.1f} |"
         )
-    return "\n".join(lines) + "\n"
+    lines.append("")
+    lines.append("> 仅为量化筛选结果，不构成投资建议。")
+    return "\n".join(lines)
 
 
 def save_result(content: str) -> None:
@@ -150,12 +247,47 @@ def save_result(content: str) -> None:
 
 
 if __name__ == "__main__":
-    if not STOCK_LIST:
-        print("STOCK_LIST 为空，请检查 Variables 配置")
-        raise SystemExit(1)
+    lg = bs.login()
+    if lg.error_code != "0":
+        raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
 
-    print(f"开始获取数据，自选股：{STOCK_LIST}")
-    all_df = fetch_latest_data()
-    result_df = screen(all_df)
-    md = format_result(all_df, result_df)
-    save_result(md)
+    try:
+        pool_df = get_stock_pool()
+        print(f"股票池 {POOL}，共 {len(pool_df)} 只")
+
+        end_date = datetime.now().strftime("%Y-%m-%d")
+        start_date = (datetime.now() - timedelta(days=220)).strftime("%Y-%m-%d")
+
+        passed = []
+        fail_count = 0
+        fail_reasons = {}
+
+        for idx, row in pool_df.iterrows():
+            bs_code = row["bs_code"]
+            name = row["name"]
+            rows = fetch_history(bs_code, start_date, end_date)
+            m = calc_metrics(bs_code, name, rows)
+            if m.get("ok"):
+                passed.append(m)
+            else:
+                fail_count += 1
+                reason = m.get("reason", "未知")
+                fail_reasons[reason] = fail_reasons.get(reason, 0) + 1
+
+            if (idx + 1) % 50 == 0:
+                print(f"已处理 {idx+1}/{len(pool_df)}")
+            time.sleep(0.05)
+
+        passed_df = pd.DataFrame(passed)
+        if not passed_df.empty:
+            passed_df = score_and_rank(passed_df)
+
+        md = format_markdown(passed_df, passed_df, fail_count, len(pool_df))
+        save_result(md)
+
+        print("淘汰原因统计（部分）：")
+        for k, v in sorted(fail_reasons.items(), key=lambda x: -x[1])[:10]:
+            print(f"  {k}: {v}")
+
+    finally:
+        bs.logout()
