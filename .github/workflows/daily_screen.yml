@@ -1,0 +1,20 @@
+name: Daily Stock Screen
+
+on:
+  schedule:
+    - cron: '0 10 * * 1-5'   # UTC 10:00 = 北京时间 18:00，周一到周五
+  workflow_dispatch:          # 允许手动触发
+
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: pip install -r requirements.txt
+      - run: python main.py
+        env:
+          WECHAT_WEBHOOK_URL: ${{ secrets.WECHAT_WEBHOOK_URL }}
+          STOCK_LIST: ${{ secrets.STOCK_LIST }}
