@@ -1,3 +1,2 @@
-akshare
+baostock
 pandas
-akshare-proxy-patch
