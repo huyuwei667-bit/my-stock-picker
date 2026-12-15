@@ -5,16 +5,29 @@ on:
     - cron: '0 10 * * 1-5'   # UTC 10:00 = 北京时间 18:00，周一到周五
   workflow_dispatch:          # 允许手动触发
 
+permissions:
+  contents: write             # 必须加，否则无法 git push
+
 jobs:
   screen:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+
       - run: pip install -r requirements.txt
+
       - run: python main.py
         env:
-          WECHAT_WEBHOOK_URL: ${{ secrets.WECHAT_WEBHOOK_URL }}
-          STOCK_LIST: ${{ secrets.STOCK_LIST }}
+          STOCK_LIST: ${{ vars.STOCK_LIST }}
+
+      - name: Commit result
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add result.md
+          git diff --cached --quiet || git commit -m "Update stock screen result"
+          git push
