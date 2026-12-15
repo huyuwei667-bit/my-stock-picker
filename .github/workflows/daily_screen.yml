@@ -3,10 +3,10 @@ name: Daily Stock Screen
 on:
   schedule:
     - cron: '0 10 * * 1-5'   # UTC 10:00 = 北京时间 18:00，周一到周五
-  workflow_dispatch:          # 允许手动触发
+  workflow_dispatch:
 
 permissions:
-  contents: write             # 必须加，否则无法 git push
+  contents: write
 
 jobs:
   screen:
@@ -22,6 +22,8 @@ jobs:
 
       - run: python main.py
         env:
+          POOL: ${{ vars.POOL }}
+          TOP_N: ${{ vars.TOP_N }}
           STOCK_LIST: ${{ vars.STOCK_LIST }}
 
       - name: Commit result
