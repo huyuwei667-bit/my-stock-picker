@@ -1,4 +1,5 @@
 import os
+import akshare_proxy_patch
 import akshare as ak
 import pandas as pd
 from datetime import datetime
